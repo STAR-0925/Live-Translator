@@ -42,17 +42,23 @@ public sealed class OllamaProvider : ProviderBase
         request.Trace?.MarkHeaders();
         await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
 
+        bool ended = false, hasText = false;
         await foreach (var line in StreamReaders.ReadLinesAsync(stream, ct).ConfigureAwait(false))
         {
-            var (text, done) = ParseLine(line);
+            (var text, ended, var doneReason) = ParseLine(line);
+            request.Trace?.SetFinishReason(doneReason); // "stop" or "length"
             if (!string.IsNullOrEmpty(text))
+            {
+                hasText = true;
                 yield return text;
-            if (done)
-                yield break;
+            }
+            if (ended)
+                break;
         }
+        CheckStreamEnd(ended, hasText);
     }
 
-    internal static (string? Text, bool Done) ParseLine(string line)
+    internal static (string? Text, bool Done, string? DoneReason) ParseLine(string line)
     {
         using var doc = JsonDocument.Parse(line);
         var root = doc.RootElement;
@@ -62,7 +68,8 @@ public sealed class OllamaProvider : ProviderBase
         if (root.TryGetProperty("message", out var message) && message.TryGetProperty("content", out var content))
             text = content.GetString();
         var done = root.TryGetProperty("done", out var d) && d.ValueKind == JsonValueKind.True;
-        return (text, done);
+        var reason = root.TryGetProperty("done_reason", out var r) && r.ValueKind == JsonValueKind.String ? r.GetString() : null;
+        return (text, done, reason);
     }
 
     private void Authorize(HttpRequestMessage message)

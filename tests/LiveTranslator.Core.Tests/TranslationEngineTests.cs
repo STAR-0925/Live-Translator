@@ -122,6 +122,71 @@ public sealed class TranslationEngineTests : IAsyncDisposable
         Assert.Single(EntryIds());
     }
 
+    private async Task SubmitAndWait(TranslationEngine engine, string text)
+    {
+        // An unfinished marker word makes "this snapshot has been processed" observable.
+        var marker = "m" + ++_marker;
+        engine.Submit(text + " " + marker);
+        await TestData.WaitUntil(() => { lock (_partials) return _partials.Count > 0 && _partials[^1].Source == marker; }, because: text);
+    }
+
+    private int _marker;
+
+    private string[] Shown()
+    {
+        lock (_entries)
+            return _entries.GroupBy(e => e.Id).OrderBy(g => g.Key).Select(g => g.Last().Source).ToArray();
+    }
+
+    [Fact]
+    public async Task Sentence_said_again_later_is_shown_again_but_only_once()
+    {
+        var engine = Create(FakeProvider.Echo(), o => o.PartialTranslation = false);
+        string[] spoken = ["Hello everyone.", "Thank you.", "Apples are red.", "Dogs can run fast.", "Seven boats sailed.",
+                           "Music plays loudly.", "Winter is cold.", "Thank you.", "Birds fly south.", "Thank you."];
+
+        for (int i = 1; i <= spoken.Length; i++)
+        {
+            await SubmitAndWait(engine, string.Join(' ', spoken[..i]));
+            await SubmitAndWait(engine, string.Join(' ', spoken[..i])); // the same sentences keep coming back
+        }
+
+        Assert.Equal(spoken, Shown());
+    }
+
+    [Fact]
+    public async Task Repeated_sentence_is_not_shown_again_when_its_first_occurrence_is_no_longer_tracked()
+    {
+        var engine = Create(FakeProvider.Echo(), o => o.PartialTranslation = false);
+        // Far more sentences on screen than are tracked; the caption still shows the forgotten "Thank you.".
+        var spoken = new List<string> { "Thank you." };
+        for (int i = 0; i < 30; i++)
+            spoken.Add(new string((char)('a' + i % 26), 6 + i / 26) + ".");
+        spoken.Add("Thank you.");
+        for (int i = 1; i <= spoken.Count; i++)
+            await SubmitAndWait(engine, string.Join(' ', spoken.Take(i)));
+
+        for (int i = 0; i < 5; i++)
+            await SubmitAndWait(engine, string.Join(' ', spoken));
+
+        Assert.Equal(spoken, Shown());
+    }
+
+    [Fact]
+    public async Task Rewriting_a_sentence_does_not_show_the_ones_after_it_again()
+    {
+        var engine = Create(FakeProvider.Echo(), o => o.PartialTranslation = false);
+        await SubmitAndWait(engine, "Apples are red. Dogs can run fast. Thank you.");
+        await SubmitAndWait(engine, "Apples are red. Dogs can run fast. Thank you. Music plays.");
+        var before = Shown();
+
+        // The middle sentence comes back as something else entirely, so its entry is newer than its successors'.
+        await SubmitAndWait(engine, "Apples are red. Completely different words. Thank you. Music plays.");
+        await SubmitAndWait(engine, "Apples are red. Completely different words. Thank you. Music plays.");
+
+        Assert.Equal([.. before, "Completely different words."], Shown());
+    }
+
     [Fact]
     public async Task Recognition_revision_retranslates_the_same_entry()
     {
@@ -226,6 +291,50 @@ public sealed class TranslationEngineTests : IAsyncDisposable
             yield break;
 #pragma warning restore CS0162
         }
+    }
+
+    [Fact]
+    public async Task Answer_cut_off_at_the_token_limit_is_shown_but_neither_finished_nor_cached()
+    {
+        int calls = 0;
+        static async IAsyncEnumerable<string> Answer(TranslationRequest r, bool cut)
+        {
+            await Task.Yield();
+            yield return cut ? "half" : "whole";
+            r.Trace!.SetFinishReason(cut ? RequestTrace.LengthLimit : "stop");
+        }
+        var engine = Create(new FakeProvider((r, _) => Answer(r, cut: Interlocked.Increment(ref calls) == 1)));
+
+        engine.TranslateText("A long sentence.");
+        await TestData.WaitUntil(() => Latest(1)?.Status == EntryStatus.Error);
+        Assert.Equal("half", Latest(1)!.Translation);
+        Assert.Contains("译文不完整", Latest(1)!.Error);
+        lock (_errors)
+            Assert.Single(_errors);
+
+        engine.TranslateText("A long sentence."); // asked again instead of repeating the half answer
+        await TestData.WaitUntil(() => IsDone(2));
+        Assert.Equal("whole", Latest(2)!.Translation);
+    }
+
+    [Fact]
+    public async Task Speculative_answer_cut_off_at_the_token_limit_is_not_promoted_to_a_finished_one()
+    {
+        static async IAsyncEnumerable<string> Cut(TranslationRequest r)
+        {
+            await Task.Yield();
+            yield return "half";
+            r.Trace!.SetFinishReason(RequestTrace.LengthLimit);
+        }
+        var engine = Create(new FakeProvider((r, _) => Cut(r)));
+
+        engine.Submit("Hello world");
+        await TestData.WaitUntil(() => { lock (_partials) return _partials.Any(p => p is { Translation: "half", IsTranslating: false }); });
+        engine.Submit("Hello world.");
+        await TestData.WaitUntil(() => EntryIds().Length == 1 && Latest(EntryIds()[0])!.Status == EntryStatus.Error);
+
+        lock (_entries)
+            Assert.DoesNotContain(_entries, e => e.Status == EntryStatus.Done);
     }
 
     [Fact]

@@ -40,6 +40,8 @@ public class TextNormalizerTests
     [InlineData("hello ,world .", "hello, world.")]
     [InlineData("你好 。 世界", "你好。世界")]
     [InlineData("pi is 3.14", "pi is 3.14")]
+    [InlineData("raised 1,000,000 dollars ,then left", "raised 1,000,000 dollars, then left")] // no padding inside a number
+    [InlineData("count 1, 2 ,3", "count 1, 2, 3")] // a spoken list is not a number
     public void Normalizes_spacing_and_acronyms(string input, string expected) =>
         Assert.Equal(expected, TextNormalizer.Normalize(input));
 

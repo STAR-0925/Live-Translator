@@ -105,6 +105,53 @@ public sealed class FragmentTranslationTests : IAsyncDisposable
     private const string Slept = "ちゃんと休みましたからめっちゃ寝た。";
     private const string Merged = "もうありえんぐらい寝た";
 
+    [Theory]
+    [InlineData("The company raised 1,000,000 dollars from investors last year.")]
+    [InlineData("The meeting will start at 3:30 tomorrow afternoon in the office.")]
+    [InlineData("会議は明日の午後3：30に本社のビルで始まる予定です。")]
+    public async Task Numbers_and_times_are_not_cut_in_two(string sentence)
+    {
+        var provider = FakeProvider.Echo();
+        var engine = Create(provider);
+
+        // Spoken bit by bit: every prefix is a snapshot, so each possible cut gets its chance.
+        for (int length = 1; length < sentence.Length; length++)
+        {
+            var prefix = TextNormalizer.Normalize(sentence[..length]);
+            engine.Submit(prefix);
+            await TestData.WaitUntil(() => { lock (_partials) return _partials.Count > 0 && prefix.EndsWith(_partials[^1].Source); });
+        }
+        engine.Submit(sentence);
+        await TestData.WaitUntil(() => Latest() is [.., { Status: EntryStatus.Done }]);
+
+        Assert.Equal([sentence], provider.Calls);
+    }
+
+    [Fact]
+    public async Task Clause_ending_in_a_number_is_still_split_off()
+    {
+        var provider = FakeProvider.Echo();
+        var engine = Create(provider);
+
+        engine.Submit("It happened back in 2020, when everyone stayed at home");
+        await TestData.WaitUntil(() => Latest() is [{ Status: EntryStatus.Done }]);
+
+        Assert.Equal(["It happened back in 2020,"], provider.Calls);
+    }
+
+    [Fact]
+    public async Task Long_text_without_punctuation_is_not_cut_inside_a_number()
+    {
+        var provider = FakeProvider.Echo();
+        var engine = Create(provider, o => o.LongSentenceSplitChars = 20);
+
+        // The limit of 20 (CJK counts double) falls in the middle of the number.
+        engine.Submit("会社は昨年の売上が12345678円だったと発表しましたそして来年は");
+        await TestData.WaitUntil(() => Latest() is [{ Status: EntryStatus.Done }, ..]);
+
+        Assert.Equal("会社は昨年の売上が", Latest()[0].Source);
+    }
+
     [Fact]
     public async Task Sentence_whose_full_stop_is_taken_back_is_not_translated_again()
     {
