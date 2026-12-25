@@ -28,15 +28,14 @@ public static class TranslatorHttpClient
             MaxConnectionsPerServer = 16,
         };
 
-        var p = proxy?.Trim() ?? "";
-        if (p.Equals("none", StringComparison.OrdinalIgnoreCase) || p.Equals("direct", StringComparison.OrdinalIgnoreCase))
+        if (!TryParseProxy(proxy, out var direct, out var proxyUri))
+            throw new FormatException($"代理地址无效: {proxy}");
+        if (direct)
         {
             handler.UseProxy = false;
         }
-        else if (p.Length > 0)
+        else if (proxyUri is not null)
         {
-            if (!Uri.TryCreate(p, UriKind.Absolute, out var proxyUri))
-                throw new FormatException($"代理地址无效: {p}");
             handler.Proxy = new WebProxy(proxyUri);
             handler.UseProxy = true;
         }
@@ -53,6 +52,26 @@ public static class TranslatorHttpClient
         // page (bot detection); a profile's extra headers can still override it per request.
         client.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);
         return client;
+    }
+
+    /// <summary>
+    /// Reads the proxy setting. An address without a scheme ("localhost:7890") is an HTTP proxy; .NET
+    /// would take "localhost" for the scheme and then fail every request.
+    /// </summary>
+    /// <param name="direct">Connect without any proxy.</param>
+    /// <param name="address">The proxy to use; null together with <paramref name="direct"/> false means the system proxy.</param>
+    /// <returns>False when the setting is not a usable proxy address.</returns>
+    public static bool TryParseProxy(string? proxy, out bool direct, out Uri? address)
+    {
+        var p = proxy?.Trim() ?? "";
+        address = null;
+        direct = p.Equals("none", StringComparison.OrdinalIgnoreCase) || p.Equals("direct", StringComparison.OrdinalIgnoreCase);
+        if (direct || p.Length == 0)
+            return true;
+        if (!p.Contains("://", StringComparison.Ordinal))
+            p = "http://" + p;
+        return Uri.TryCreate(p, UriKind.Absolute, out address) &&
+               address.Scheme is "http" or "https" or "socks4" or "socks4a" or "socks5" && address.Host.Length > 0;
     }
 
     public static string UserAgent { get; } =

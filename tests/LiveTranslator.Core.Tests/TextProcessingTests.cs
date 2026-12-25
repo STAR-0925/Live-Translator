@@ -64,6 +64,18 @@ public class TextNormalizerTests
         Assert.Equal("this is a fairly long line without any punctuation. short one, next", text);
     }
 
+    [Theory]
+    [InlineData("It happened in 2020. 5 people came.", 2)]
+    [InlineData("Open google.com now.", 1)]
+    [InlineData("We use Node.js and version 3.5 here.", 1)]
+    public void Dot_ends_a_sentence_only_outside_names_and_numbers(string raw, int sentences)
+    {
+        var text = TextNormalizer.Normalize(raw);
+
+        Assert.Equal(raw, text);
+        Assert.Equal(sentences, Segmenter.Split(text).Complete.Count);
+    }
+
     [Fact]
     public void Empty_lines_do_not_crash() => Assert.Equal("a, b", TextNormalizer.Normalize("a\n\n\nb"));
 }

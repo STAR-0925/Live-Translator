@@ -50,6 +50,20 @@ public sealed class ProviderProfile : ObservableModel
 
     public override string ToString() => Name;
 
+    /// <summary>Fills in what a hand-edited file may lack: an id, texts that are not null, a known protocol.</summary>
+    internal void Repair()
+    {
+        if (string.IsNullOrWhiteSpace(Id))
+            Id = Guid.NewGuid().ToString("N");
+        Name ??= "";
+        PresetId ??= "";
+        BaseUrl ??= "";
+        ApiKey ??= "";
+        Model ??= "";
+        if (!Enum.IsDefined(Protocol))
+            Protocol = ProviderProtocol.OpenAI;
+    }
+
     public ProviderProfile Clone() => new()
     {
         Id = Id,

@@ -21,16 +21,13 @@ public static partial class TextNormalizer
     [GeneratedRegex(@"\b([A-Z]{2,})\.\s+(?=[a-z])")]
     private static partial Regex AcronymTrailingDot();
 
-    // The comma inside a number ("1,000") is part of it: padding it would let the number be cut in two.
-    [GeneratedRegex(@"\s*(?!(?<=\d),\d)([.!?,])\s*")]
+    // A mark inside a number ("1,000", "3.5") or a dot inside a name ("google.com") is part of it:
+    // padding it would let the number or name be cut in two.
+    [GeneratedRegex(@"\s*(?!(?<=\d)[.,]\d|(?<=[A-Za-z0-9])\.[a-z])([.!?,])\s*")]
     private static partial Regex PunctuationSpace();
 
     [GeneratedRegex(@"\s*([。！？，、])\s*")]
     private static partial Regex CjkPunctuationSpace();
-
-    // Never strip the dot in decimals ("3.5"), which PunctuationSpace would otherwise pad.
-    [GeneratedRegex(@"(\d)\. (\d)")]
-    private static partial Regex DecimalPoint();
 
     /// <summary>A sentence at least this many UTF-8 bytes long is treated as finished at a line break.</summary>
     private const int ParagraphBreakBytes = 40;
@@ -45,7 +42,6 @@ public static partial class TextNormalizer
         text = AcronymTrailingDot().Replace(text, "$1 ");
         text = PunctuationSpace().Replace(text, "$1 ");
         text = CjkPunctuationSpace().Replace(text, "$1");
-        text = DecimalPoint().Replace(text, "$1.$2");
         return text.Trim();
     }
 

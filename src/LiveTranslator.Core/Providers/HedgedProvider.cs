@@ -6,7 +6,8 @@ namespace LiveTranslator.Core.Providers;
 
 /// <summary>
 /// Hedged request: if the primary provider has not produced its first token within the delay
-/// (or fails), the backup is started too, and whichever streams first wins; the loser is cancelled.
+/// (or fails, or answers without any text), the backup is started too, and whichever streams first
+/// wins; the loser is cancelled.
 /// Cuts tail latency caused by a slow or overloaded endpoint without doubling normal cost.
 /// </summary>
 public sealed class HedgedProvider : ITranslationProvider
@@ -29,8 +30,10 @@ public sealed class HedgedProvider : ITranslationProvider
     {
         var channel = Channel.CreateUnbounded<Item>(new UnboundedChannelOptions { SingleReader = true });
         var sources = new[] { CancellationTokenSource.CreateLinkedTokenSource(ct), CancellationTokenSource.CreateLinkedTokenSource(ct) };
-        var pumps = new List<Task> { Task.Run(() => PumpAsync(_primary, 0, request, channel.Writer, sources[0].Token)) };
+        var traces = new[] { new RequestTrace(request.Trace), new RequestTrace(request.Trace) };
+        var pumps = new List<Task> { Task.Run(() => PumpAsync(_primary, 0, request with { Trace = traces[0] }, channel.Writer, sources[0].Token)) };
         var errors = new Exception?[2];
+        var empty = new bool[2];
         var backupStarted = false;
         var winner = -1;
         var delayTask = Task.Delay(_delay, ct);
@@ -61,12 +64,14 @@ public sealed class HedgedProvider : ITranslationProvider
                         break;
 
                     case ItemKind.Done:
-                        if (winner < 0)
-                        {
-                            winner = item.Source; // finished with empty output: still a valid answer
-                            sources[1 - winner].Cancel();
-                        }
                         if (item.Source == winner)
+                        {
+                            request.Trace?.SetFinishReason(traces[winner].FinishReason);
+                            yield break;
+                        }
+                        // Without any text it is no answer (e.g. the token budget went into thinking): the other one may do better.
+                        empty[item.Source] = true;
+                        if (winner < 0 && GiveUp())
                             yield break;
                         break;
 
@@ -74,13 +79,8 @@ public sealed class HedgedProvider : ITranslationProvider
                         errors[item.Source] = item.Error;
                         if (item.Source == winner)
                             ExceptionDispatchInfo.Throw(item.Error!);
-                        if (winner < 0)
-                        {
-                            if (!backupStarted)
-                                StartBackup();
-                            else if (errors[0] is not null && errors[1] is not null)
-                                ExceptionDispatchInfo.Throw(errors[0]!);
-                        }
+                        if (winner < 0 && GiveUp())
+                            yield break;
                         break;
                 }
             }
@@ -97,10 +97,27 @@ public sealed class HedgedProvider : ITranslationProvider
             }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
 
+        // One copy ended without an answer: start or await the other. Once both have, the outcome is the
+        // primary's: its error, or true to end with an empty answer.
+        bool GiveUp()
+        {
+            if (!backupStarted)
+            {
+                StartBackup();
+                return false;
+            }
+            if (!(empty[0] || errors[0] is not null) || !(empty[1] || errors[1] is not null))
+                return false;
+            if (errors[0] is { } error)
+                ExceptionDispatchInfo.Throw(error);
+            request.Trace?.SetFinishReason(traces[0].FinishReason);
+            return true;
+        }
+
         void StartBackup()
         {
             backupStarted = true;
-            pumps.Add(Task.Run(() => PumpAsync(_backup, 1, request, channel.Writer, sources[1].Token)));
+            pumps.Add(Task.Run(() => PumpAsync(_backup, 1, request with { Trace = traces[1] }, channel.Writer, sources[1].Token)));
         }
     }
 

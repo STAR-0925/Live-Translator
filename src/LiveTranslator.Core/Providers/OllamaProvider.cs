@@ -99,7 +99,7 @@ public sealed class OllamaProvider : ProviderBase
         }
     }
 
-    public override async Task<IReadOnlyList<string>> ListModelsAsync(CancellationToken ct = default)
+    protected override async Task<IReadOnlyList<string>> ListModelsCoreAsync(CancellationToken ct)
     {
         using var message = new HttpRequestMessage(HttpMethod.Get, CombineUrl(Profile.BaseUrl, "/api/tags"));
         Authorize(message);
