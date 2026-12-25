@@ -21,7 +21,8 @@ public static partial class TextNormalizer
     [GeneratedRegex(@"\b([A-Z]{2,})\.\s+(?=[a-z])")]
     private static partial Regex AcronymTrailingDot();
 
-    [GeneratedRegex(@"\s*([.!?,])\s*")]
+    // The comma inside a number ("1,000") is part of it: padding it would let the number be cut in two.
+    [GeneratedRegex(@"\s*(?!(?<=\d),\d)([.!?,])\s*")]
     private static partial Regex PunctuationSpace();
 
     [GeneratedRegex(@"\s*([。！？，、])\s*")]

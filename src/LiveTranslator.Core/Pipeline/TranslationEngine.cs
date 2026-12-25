@@ -331,10 +331,12 @@ public sealed class TranslationEngine : IAsyncDisposable
     /// LiveCaptions keeps a rolling window and keeps rewriting recent words, so every snapshot
     /// repeats sentences we have already seen, sometimes slightly corrected. Each one is matched
     /// against tracked entries: identical → ignore, corrected → re-translate in place, else new.
+    /// A sentence said again later ("Thank you.") is new even though an identical one is tracked.
     /// </summary>
     private void CommitSentences(IReadOnlyList<string> complete, long now)
     {
         var consumed = new HashSet<Entry>();
+        long previousId = 0; // entry of the sentence before this one
         for (int i = Math.Max(0, complete.Count - CandidateSentences); i < complete.Count; i++)
         {
             var sentence = complete[i];
@@ -357,8 +359,12 @@ public sealed class TranslationEngine : IAsyncDisposable
                     similar = e;
             }
 
+            if (exact is not null && previousId > exact.Id && IsSaidAgain(key, complete))
+                exact = null;
+
             if (exact is not null)
             {
+                previousId = exact.Id;
                 consumed.Add(exact);
                 exact.SeenAt = now;
                 if (exact.Source != sentence && !exact.Hidden)
@@ -378,6 +384,7 @@ public sealed class TranslationEngine : IAsyncDisposable
                 var whole = Track(sentence, key, hidden: true, now);
                 whole.Group = group; // lets this sentence be recognised again if its full stop is taken back
                 consumed.Add(whole);
+                previousId = whole.Id;
                 var tailKey = TextKey.Of(tail);
                 if (tailKey.Length > 0)
                 {
@@ -390,16 +397,27 @@ public sealed class TranslationEngine : IAsyncDisposable
             else if (similar is not null)
             {
                 consumed.Add(similar);
+                previousId = similar.Id;
                 Revise(similar, sentence, key, now);
             }
             else
             {
                 var entry = Track(sentence, key, hidden: false, now);
                 consumed.Add(entry);
+                previousId = entry.Id;
                 StartFinal(entry, now);
             }
         }
     }
+
+    /// <summary>
+    /// The caption shows this sentence more often than it is tracked, so its latest occurrence has not
+    /// been translated yet. Only asked when the matching entry is older than the sentence before this
+    /// one: on its own a surplus proves nothing, because entries of long-gone sentences are dropped
+    /// while their text is still on screen.
+    /// </summary>
+    private bool IsSaidAgain(string key, IReadOnlyList<string> complete) =>
+        complete.Count(s => TextKey.Of(s) == key) > _tracked.Count(e => e.Key == key);
 
     /// <summary>
     /// LiveCaptions sometimes takes back a finished sentence's full stop and runs it into the next one
@@ -634,6 +652,13 @@ public sealed class TranslationEngine : IAsyncDisposable
         return partial;
     }
 
+    /// <summary>A clause mark, unless it sits inside a number or a time ("1,000", "3:30").</summary>
+    private static bool IsClauseBreak(string text, int i) =>
+        Array.IndexOf(ClauseBreaks, text[i]) >= 0 && !IsBetweenDigits(text, i);
+
+    private static bool IsBetweenDigits(string text, int i) =>
+        i > 0 && i + 1 < text.Length && char.IsDigit(text[i - 1]) && char.IsDigit(text[i + 1]);
+
     /// <summary>
     /// The first clause boundary the speaker has clearly moved past (LiveCaptions no longer rewrites
     /// it), once the clause is long enough to translate on its own.
@@ -642,7 +667,7 @@ public sealed class TranslationEngine : IAsyncDisposable
     {
         for (int i = 1; i < text.Length; i++)
         {
-            if (Array.IndexOf(ClauseBreaks, text[i]) >= 0 &&
+            if (IsClauseBreak(text, i) &&
                 TextKey.WeightedLength(text[..(i + 1)]) >= minChars &&
                 TextKey.WeightedLength(text[(i + 1)..]) >= ChunkSettledTail)
                 return i + 1;
@@ -655,7 +680,7 @@ public sealed class TranslationEngine : IAsyncDisposable
         // Prefer the last clause boundary the speaker has clearly moved past.
         for (int i = text.Length - 1; i > 0; i--)
         {
-            if (Array.IndexOf(ClauseBreaks, text[i]) >= 0 &&
+            if (IsClauseBreak(text, i) &&
                 TextKey.WeightedLength(text[(i + 1)..]) >= ChunkSettledTail &&
                 TextKey.WeightedLength(text[..(i + 1)]) >= limit / 3)
                 return i + 1;
@@ -673,8 +698,17 @@ public sealed class TranslationEngine : IAsyncDisposable
             if (space > 0)
                 cut = space;
         }
+        // CJK text has no word gaps to fall back on: step back to the start of a number instead of splitting it.
+        int number = cut;
+        while (number > 0 && IsNumberPart(text, number - 1) && IsNumberPart(text, number))
+            number--;
+        if (number > 0)
+            cut = number;
         return TextKey.WeightedLength(text[cut..]) >= ChunkSettledTail ? cut : -1;
     }
+
+    private static bool IsNumberPart(string text, int i) =>
+        char.IsDigit(text[i]) || ((text[i] == '.' || Array.IndexOf(ClauseBreaks, text[i]) >= 0) && IsBetweenDigits(text, i));
 
     // ──────────────────────────── partial sentence ────────────────────────────
 
@@ -836,8 +870,10 @@ public sealed class TranslationEngine : IAsyncDisposable
         if (text.Length <= maxChars)
             return text;
         int cut = text.Length - maxChars;
-        int boundary = text.IndexOfAny([',', '，', '、', ' '], cut);
-        return boundary >= 0 && boundary < text.Length - 1 ? text[(boundary + 1)..].Trim() : text[cut..].Trim();
+        int boundary = cut;
+        while (boundary < text.Length && (text[boundary] is not (',' or '，' or '、' or ' ') || IsBetweenDigits(text, boundary)))
+            boundary++;
+        return boundary < text.Length - 1 ? text[(boundary + 1)..].Trim() : text[cut..].Trim();
     }
 
     // ───────────────────────────── request jobs ─────────────────────────────
@@ -953,7 +989,7 @@ public sealed class TranslationEngine : IAsyncDisposable
             }
             else
             {
-                if (job.Config.Options.CacheEnabled)
+                if (job.Config.Options.CacheEnabled && !job.Trace.IsTruncated)
                     _cache.Set(CacheKey(job.Config, job.Key), text);
                 TryShowPartial(job);
             }
@@ -1017,8 +1053,17 @@ public sealed class TranslationEngine : IAsyncDisposable
             return;
         }
         e.Translation = text;
-        e.Status = EntryStatus.Done;
         e.Provisional = false;
+        if (job.Trace.IsTruncated)
+        {
+            // Half a sentence: show it, but never as finished, and never reuse it as cache or context.
+            e.Status = EntryStatus.Error;
+            e.Error = "译文不完整：达到了输出长度上限，请调大该服务的“最大输出 Token”";
+            Emit(e);
+            Error?.Invoke(e.Error);
+            return;
+        }
+        e.Status = EntryStatus.Done;
         if (job.Config.Options.CacheEnabled)
             _cache.Set(CacheKey(job.Config, e.Key), text);
         AddContext(e.Source, text);

@@ -209,6 +209,68 @@ public class OpenAICompatibleProviderTests
         Assert.True(retried.RootElement.TryGetProperty("temperature", out _)); // other parameters are kept
     }
 
+    private const string Good = """{"choices":[{"delta":{"content":"好"}}]}""";
+
+    private static OpenAICompatibleProvider Qwen(HttpMessageHandler handler) =>
+        new(TestData.Profile(ProviderProtocol.OpenAI, "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus"), new HttpClient(handler));
+
+    [Fact]
+    public async Task Sentence_refused_for_its_content_does_not_switch_thinking_back_on()
+    {
+        var handler = new FakeHandler(r => r.Content!.ReadAsStringAsync().Result.Contains("forbidden words")
+            ? FakeHandler.Text("""{"error":{"message":"Input data may contain inappropriate content."}}""", "application/json", HttpStatusCode.BadRequest)
+            : FakeHandler.Sse(Good, "[DONE]"));
+        var provider = Qwen(handler);
+
+        // Even as the very first request, when it is not known yet which switch the service takes.
+        var ex = await Assert.ThrowsAsync<ProviderException>(() => TestData.Collect(provider.TranslateStreamAsync(TestData.Request("forbidden words"))));
+        Assert.Contains("inappropriate content", ex.Message);
+        Assert.Equal(["好"], await TestData.Collect(provider.TranslateStreamAsync(TestData.Request("fine"))));
+        await Assert.ThrowsAsync<ProviderException>(() => TestData.Collect(provider.TranslateStreamAsync(TestData.Request("forbidden words"))));
+        var before = handler.Requests.Count;
+        Assert.Equal(["好"], await TestData.Collect(provider.TranslateStreamAsync(TestData.Request("fine"))));
+
+        Assert.Equal(before + 1, handler.Requests.Count);
+        Assert.False(JsonNode.Parse(handler.Requests[^1].Body)!["enable_thinking"]!.GetValue<bool>());
+    }
+
+    /// <summary>Holds the first requests until all of them have arrived, then refuses their temperature one after the other.</summary>
+    private sealed class RefusesTemperatureTogether(int together) : HttpMessageHandler
+    {
+        private readonly TaskCompletionSource _allArrived = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _arrived;
+        public List<string> Bodies { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var body = await request.Content!.ReadAsStringAsync(ct);
+            lock (Bodies)
+                Bodies.Add(body);
+            if (!body.Contains("temperature"))
+                return FakeHandler.Sse(Good, "[DONE]");
+            var order = Interlocked.Increment(ref _arrived);
+            if (order == together)
+                _allArrived.SetResult();
+            await _allArrived.Task.WaitAsync(ct);
+            await Task.Delay(order * 40, ct); // the later one must see what the earlier one found out
+            return FakeHandler.Text("""{"error":{"message":"'temperature' is not supported"}}""", "application/json", HttpStatusCode.BadRequest);
+        }
+    }
+
+    [Fact]
+    public async Task Concurrent_requests_refused_for_their_temperature_keep_thinking_off()
+    {
+        var handler = new RefusesTemperatureTogether(3);
+        var provider = Qwen(handler);
+
+        var answers = await Task.WhenAll(Enumerable.Range(0, 3).Select(i =>
+            TestData.Collect(provider.TranslateStreamAsync(TestData.Request("s" + i)))));
+
+        Assert.All(answers, a => Assert.Equal(["好"], a));
+        Assert.Equal(6, handler.Bodies.Count); // each refused once, then repeated without the temperature
+        Assert.All(handler.Bodies, b => Assert.False(JsonNode.Parse(b)!["enable_thinking"]!.GetValue<bool>()));
+    }
+
     [Fact]
     public async Task Official_openai_uses_max_completion_tokens_and_azure_uses_api_key_header()
     {
@@ -463,6 +525,90 @@ public class OllamaProviderTests
 
         var ex = await Assert.ThrowsAsync<ProviderException>(() => TestData.Collect(provider.TranslateStreamAsync(TestData.Request())));
         Assert.Contains("not found", ex.Message);
+    }
+}
+
+/// <summary>An answer that stops early must be recognisable as incomplete, whichever protocol it came through.</summary>
+public class IncompleteAnswerTests
+{
+    /// <param name="Half">One piece of answer text, without anything that ends the answer.</param>
+    /// <param name="End">What the service sends when the answer is complete.</param>
+    /// <param name="Limit">What it sends when the answer hit the output token limit.</param>
+    private sealed record Wire(string Half, string End, string Limit, string MediaType = "text/event-stream");
+
+    private static Wire WireOf(ProviderProtocol protocol) => protocol switch
+    {
+        ProviderProtocol.OpenAI => new(
+            Sse("""{"choices":[{"delta":{"content":"半"},"finish_reason":null}]}"""),
+            Sse("[DONE]"),
+            Sse("""{"choices":[{"delta":{},"finish_reason":"length"}]}""") + Sse("[DONE]")),
+        ProviderProtocol.Anthropic => new(
+            Sse("""{"type":"content_block_delta","delta":{"type":"text_delta","text":"半"}}"""),
+            Sse("""{"type":"message_delta","delta":{"stop_reason":"end_turn"}}""") + Sse("""{"type":"message_stop"}"""),
+            Sse("""{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}""") + Sse("""{"type":"message_stop"}""")),
+        ProviderProtocol.Gemini => new(
+            Sse("""{"candidates":[{"content":{"parts":[{"text":"半"}]}}]}"""),
+            Sse("""{"candidates":[{"finishReason":"STOP"}]}"""),
+            Sse("""{"candidates":[{"finishReason":"MAX_TOKENS"}]}""")),
+        ProviderProtocol.Ollama => new(
+            "{\"message\":{\"content\":\"半\"},\"done\":false}\n",
+            "{\"message\":{\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\"}\n",
+            "{\"message\":{\"content\":\"\"},\"done\":true,\"done_reason\":\"length\"}\n", "application/x-ndjson"),
+        _ => throw new ArgumentOutOfRangeException(nameof(protocol)),
+    };
+
+    private static string Sse(string payload) => $"data: {payload}\n\n";
+
+    /// <summary>A provider answering its requests with these bodies, in order.</summary>
+    private static ITranslationProvider Create(ProviderProtocol protocol, string mediaType, params string[] bodies)
+    {
+        int next = 0;
+        var handler = new FakeHandler(_ => FakeHandler.Text(bodies[next++], mediaType));
+        return ProviderFactory.Create(TestData.Profile(protocol, "https://api.example.com/v1"), new HttpClient(handler));
+    }
+
+    [Theory]
+    [InlineData(ProviderProtocol.OpenAI)]
+    [InlineData(ProviderProtocol.Anthropic)]
+    [InlineData(ProviderProtocol.Gemini)]
+    [InlineData(ProviderProtocol.Ollama)]
+    public async Task Token_limit_is_reported_in_the_trace(ProviderProtocol protocol)
+    {
+        var wire = WireOf(protocol);
+        var provider = Create(protocol, wire.MediaType, wire.Half + wire.Limit, wire.Half + wire.End);
+        RequestTrace cut = new(), complete = new();
+
+        Assert.Equal(["半"], await TestData.Collect(provider.TranslateStreamAsync(TestData.Request() with { Trace = cut })));
+        Assert.Equal(["半"], await TestData.Collect(provider.TranslateStreamAsync(TestData.Request() with { Trace = complete })));
+
+        Assert.True(cut.IsTruncated);
+        Assert.False(complete.IsTruncated);
+    }
+
+    [Theory]
+    [InlineData(ProviderProtocol.OpenAI)]
+    [InlineData(ProviderProtocol.Anthropic)]
+    [InlineData(ProviderProtocol.Gemini)]
+    [InlineData(ProviderProtocol.Ollama)]
+    public async Task Stream_that_ends_without_the_usual_end_marker_is_an_error(ProviderProtocol protocol)
+    {
+        var wire = WireOf(protocol);
+        var provider = Create(protocol, wire.MediaType, wire.Half + wire.End, wire.Half);
+        await TestData.Collect(provider.TranslateStreamAsync(TestData.Request()));
+
+        var ex = await Assert.ThrowsAsync<ProviderException>(() => TestData.Collect(provider.TranslateStreamAsync(TestData.Request())));
+
+        Assert.Contains("译文不完整", ex.Message);
+    }
+
+    [Fact]
+    public async Task Gateway_that_never_sends_an_end_marker_keeps_working()
+    {
+        var half = WireOf(ProviderProtocol.OpenAI).Half;
+        var provider = Create(ProviderProtocol.OpenAI, "text/event-stream", half, half, half);
+
+        for (int i = 0; i < 3; i++)
+            Assert.Equal(["半"], await TestData.Collect(provider.TranslateStreamAsync(TestData.Request())));
     }
 }
 

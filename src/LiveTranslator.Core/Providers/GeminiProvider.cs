@@ -70,18 +70,36 @@ public sealed class GeminiProvider : ProviderBase
         {
             using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
             var text = ParseChunk(doc.RootElement);
+            request.Trace?.SetFinishReason(FinishReason(doc.RootElement));
             if (!string.IsNullOrEmpty(text))
                 yield return text;
             yield break;
         }
 
+        bool ended = false, hasText = false;
         await foreach (var data in StreamReaders.ReadSseDataAsync(stream, ct).ConfigureAwait(false))
         {
             using var doc = JsonDocument.Parse(data);
             var text = ParseChunk(doc.RootElement);
+            var finishReason = FinishReason(doc.RootElement);
+            request.Trace?.SetFinishReason(finishReason);
+            ended |= finishReason is not null;
             if (!string.IsNullOrEmpty(text))
+            {
+                hasText = true;
                 yield return text;
+            }
         }
+        CheckStreamEnd(ended, hasText);
+    }
+
+    private static string? FinishReason(JsonElement root)
+    {
+        if (!root.TryGetProperty("candidates", out var candidates) || candidates.GetArrayLength() == 0 ||
+            !candidates[0].TryGetProperty("finishReason", out var reason) || reason.ValueKind != JsonValueKind.String)
+            return null;
+        var value = reason.GetString();
+        return value == "MAX_TOKENS" ? RequestTrace.LengthLimit : value;
     }
 
     internal static string ParseChunk(JsonElement root)

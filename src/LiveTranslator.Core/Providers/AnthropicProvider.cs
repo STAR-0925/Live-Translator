@@ -48,22 +48,30 @@ public sealed class AnthropicProvider : ProviderBase
             var text = string.Concat(doc.RootElement.GetProperty("content").EnumerateArray()
                 .Where(b => b.TryGetProperty("type", out var t) && t.GetString() == "text")
                 .Select(b => b.GetProperty("text").GetString()));
+            request.Trace?.SetFinishReason(StopReason(doc.RootElement));
             if (text.Length > 0)
                 yield return text;
             yield break;
         }
 
+        bool ended = false, hasText = false;
         await foreach (var data in StreamReaders.ReadSseDataAsync(stream, ct).ConfigureAwait(false))
         {
-            var (text, done) = ParseEvent(data);
+            var (text, done, stopReason) = ParseEvent(data);
+            request.Trace?.SetFinishReason(stopReason);
+            ended |= done || stopReason is not null;
             if (!string.IsNullOrEmpty(text))
+            {
+                hasText = true;
                 yield return text;
+            }
             if (done)
-                yield break;
+                break;
         }
+        CheckStreamEnd(ended, hasText);
     }
 
-    internal static (string? Text, bool Done) ParseEvent(string data)
+    internal static (string? Text, bool Done, string? StopReason) ParseEvent(string data)
     {
         using var doc = JsonDocument.Parse(data);
         var root = doc.RootElement;
@@ -73,15 +81,25 @@ public sealed class AnthropicProvider : ProviderBase
             case "content_block_delta":
                 var delta = root.GetProperty("delta");
                 return delta.TryGetProperty("type", out var dt) && dt.GetString() == "text_delta"
-                    ? (delta.GetProperty("text").GetString(), false)
-                    : (null, false); // thinking_delta / signature_delta are not part of the answer
+                    ? (delta.GetProperty("text").GetString(), false, null)
+                    : (null, false, null); // thinking_delta / signature_delta are not part of the answer
+            case "message_delta":
+                return (null, false, root.TryGetProperty("delta", out var end) ? StopReason(end) : null);
             case "message_stop":
-                return (null, true);
+                return (null, true, null);
             case "error":
                 throw StreamError(ExtractErrorMessage(root.GetRawText()));
             default:
-                return (null, false);
+                return (null, false, null);
         }
+    }
+
+    private static string? StopReason(JsonElement holder)
+    {
+        if (!holder.TryGetProperty("stop_reason", out var reason) || reason.ValueKind != JsonValueKind.String)
+            return null;
+        var value = reason.GetString();
+        return value == "max_tokens" ? RequestTrace.LengthLimit : value;
     }
 
     private void Authorize(HttpRequestMessage message)

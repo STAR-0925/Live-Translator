@@ -33,7 +33,16 @@ public sealed class OpenAICompatibleProvider : ProviderBase
     protected override async IAsyncEnumerable<string> StreamCoreAsync(
         TranslationRequest request, [EnumeratorCancellation] CancellationToken ct)
     {
-        var response = await SendWithFallbacksAsync(request, ct).ConfigureAwait(false);
+        // Parameters the server rejects are dropped and the request repeated: sampling parameters here,
+        // the thinking switch in the base class. Both are remembered, so only the first request pays for it.
+        // The local copy tells what this very request was sent with, whatever concurrent ones find out.
+        var minimal = _minimalParameters;
+        var response = await SendWithThinkingOffAsync(thinkingOff => BuildChat(request, thinkingOff, minimal), ct, recover: ex =>
+        {
+            if (minimal || !IsUnsupportedParameterError(ex))
+                return false;
+            return minimal = _minimalParameters = true;
+        }).ConfigureAwait(false);
         request.Trace?.MarkHeaders();
 
         using (response)
@@ -49,40 +58,28 @@ public sealed class OpenAICompatibleProvider : ProviderBase
                 yield break;
             }
 
+            bool ended = false, hasText = false;
             await foreach (var data in StreamReaders.ReadSseDataAsync(stream, ct).ConfigureAwait(false))
             {
                 if (data == "[DONE]")
-                    yield break;
+                {
+                    ended = true;
+                    break;
+                }
                 var delta = ParseDelta(data, out var finishReason);
                 request.Trace?.SetFinishReason(finishReason);
+                ended |= finishReason is not null;
                 if (!string.IsNullOrEmpty(delta))
+                {
+                    hasText = true;
                     yield return delta;
+                }
             }
+            CheckStreamEnd(ended, hasText);
         }
     }
 
-    /// <summary>
-    /// Drops parameters the server rejects and retries: sampling parameters here, the thinking switch
-    /// in <see cref="ProviderBase.SendWithThinkingOffAsync"/>. Both are remembered, so only the first
-    /// request pays for the extra round trips.
-    /// </summary>
-    private async Task<HttpResponseMessage> SendWithFallbacksAsync(TranslationRequest request, CancellationToken ct)
-    {
-        while (true)
-        {
-            try
-            {
-                return await SendWithThinkingOffAsync(thinkingOff => BuildChat(request, thinkingOff), ct,
-                    handledByCaller: ex => !_minimalParameters && IsUnsupportedParameterError(ex)).ConfigureAwait(false);
-            }
-            catch (ProviderException ex) when (!_minimalParameters && IsUnsupportedParameterError(ex))
-            {
-                _minimalParameters = true;
-            }
-        }
-    }
-
-    private HttpRequestMessage BuildChat(TranslationRequest request, JsonObject? thinkingOff)
+    private HttpRequestMessage BuildChat(TranslationRequest request, JsonObject? thinkingOff, bool minimal)
     {
         var body = new JsonObject
         {
@@ -90,7 +87,7 @@ public sealed class OpenAICompatibleProvider : ProviderBase
             ["messages"] = PromptBuilder.OpenAIMessages(request),
             ["stream"] = Profile.Stream,
         };
-        if (!_minimalParameters)
+        if (!minimal)
         {
             if (Profile.Temperature >= 0)
                 body["temperature"] = Profile.Temperature;

@@ -36,7 +36,13 @@ public sealed class RequestTrace
     /// <summary>The answer stream ended normally.</summary>
     public void MarkEnd() => Interlocked.CompareExchange(ref _end, Stopwatch.GetTimestamp(), 0);
 
-    /// <summary>The service's own reason for ending the answer (e.g. "stop", "length", "content_filter").</summary>
+    /// <summary>The finish reason of an answer cut off at the output token limit, whatever the service calls it.</summary>
+    public const string LengthLimit = "length";
+
+    /// <summary>The answer stopped at the output token limit, so it is incomplete.</summary>
+    public bool IsTruncated => Volatile.Read(ref _finishReason) == LengthLimit;
+
+    /// <summary>The service's own reason for ending the answer (e.g. "stop", "content_filter"), or <see cref="LengthLimit"/>.</summary>
     public void SetFinishReason(string? reason)
     {
         if (!string.IsNullOrEmpty(reason))

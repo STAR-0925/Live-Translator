@@ -32,8 +32,11 @@ public abstract partial class ProviderBase : ITranslationProvider
     /// </summary>
     protected IReadOnlyList<JsonObject> ThinkingOffVariants { get; init; } = [];
 
-    // Index of the variant in use; past the end once the service has rejected them all.
+    // Index of the first variant the service accepted; past the end if it only accepts requests without one.
     private int _thinkingOffIndex;
+
+    // Set once an answer of this service arrived with an explicit end marker.
+    private volatile bool _marksEnd;
 
     public virtual string Name => string.IsNullOrWhiteSpace(Profile.Name) ? Profile.Protocol.ToString() : Profile.Name;
 
@@ -107,30 +110,63 @@ public abstract partial class ProviderBase : ITranslationProvider
     /// Sends a request carrying the current thinking-off variant (merged into the body by
     /// <paramref name="build"/>). A model that cannot stop thinking rejects the switch with 400/422:
     /// then the next, weaker variant is tried, and finally none. The choice is shared by all requests,
-    /// so only the first one pays for the extra round trips.
+    /// so only the first one pays for the extra round trips — but only once a request went through with
+    /// it: a sentence refused for its content (also a 400) fails with every variant and must not
+    /// switch thinking back on for the sentences after it.
     /// </summary>
-    /// <param name="handledByCaller">Rejections the caller recovers from itself, e.g. an unsupported temperature.</param>
+    /// <param name="recover">
+    /// Adjusts what <paramref name="build"/> sends after a rejection that is not about thinking, e.g. an
+    /// unsupported temperature; true repeats the request with the same variant.
+    /// </param>
     protected async Task<HttpResponseMessage> SendWithThinkingOffAsync(
-        Func<JsonObject?, HttpRequestMessage> build, CancellationToken ct, Func<ProviderException, bool>? handledByCaller = null)
+        Func<JsonObject?, HttpRequestMessage> build, CancellationToken ct, Func<ProviderException, bool>? recover = null)
     {
         var variants = ThinkingOffVariants;
+        var index = Volatile.Read(ref _thinkingOffIndex);
         while (true)
         {
-            var index = Volatile.Read(ref _thinkingOffIndex);
             var variant = index < variants.Count ? variants[index] : null;
             using var message = build(variant);
             try
             {
-                return await SendAsync(message, ct).ConfigureAwait(false);
+                var response = await SendAsync(message, ct).ConfigureAwait(false);
+                RememberThinkingOff(index);
+                return response;
             }
-            catch (ProviderException ex) when (variant is not null &&
-                                               ex.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity &&
-                                               handledByCaller?.Invoke(ex) != true)
+            catch (ProviderException ex) when (ex.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity)
             {
-                // Concurrent requests rejected with the same variant advance it only once.
-                Interlocked.CompareExchange(ref _thinkingOffIndex, index + 1, index);
+                if (recover?.Invoke(ex) == true)
+                    continue;
+                if (variant is null)
+                    throw;
+                index++;
             }
         }
+    }
+
+    /// <summary>Moves the shared choice forward only, so a slower concurrent request cannot undo a newer finding.</summary>
+    private void RememberThinkingOff(int index)
+    {
+        int known;
+        while ((known = Volatile.Read(ref _thinkingOffIndex)) < index &&
+               Interlocked.CompareExchange(ref _thinkingOffIndex, index, known) != known)
+        {
+        }
+    }
+
+    /// <summary>
+    /// Call when an answer stream is over. A connection closed early by a proxy or gateway looks like
+    /// a normal end of the body, so half a sentence would pass for the whole translation. Some gateways
+    /// never send an end marker, though: a missing one only counts once this service has sent it before.
+    /// </summary>
+    /// <param name="ended">The stream carried the protocol's end marker.</param>
+    /// <param name="hasText">Some answer text arrived (an empty answer is reported by the engine).</param>
+    protected void CheckStreamEnd(bool ended, bool hasText)
+    {
+        if (ended)
+            _marksEnd = true;
+        else if (hasText && _marksEnd)
+            throw new ProviderException("连接中断：回答还没说完就结束了，译文不完整");
     }
 
     /// <summary>Sends the request and converts any non-2xx status into a <see cref="ProviderException"/>.</summary>
