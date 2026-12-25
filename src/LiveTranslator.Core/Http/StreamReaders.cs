@@ -42,13 +42,10 @@ public static class StreamReaders
             if (line[0] == ':' || !line.StartsWith("data:", StringComparison.Ordinal))
                 continue; // comments, event:, id:, retry: — every payload we consume carries its own type
 
-            var value = line.AsSpan(5);
-            if (value.Length > 0 && value[0] == ' ')
-                value = value[1..];
-
-            if (data.Length == 0 && IsSelfContained(value))
+            var value = line.Length > 5 && line[5] == ' ' ? line[6..] : line[5..];
+            if (data.Length == 0 && value.Trim() is var payload && IsSelfContained(payload))
             {
-                yield return value.ToString();
+                yield return payload;
                 continue;
             }
 
@@ -70,11 +67,6 @@ public static class StreamReaders
         }
     }
 
-    private static bool IsSelfContained(ReadOnlySpan<char> value)
-    {
-        var trimmed = value.Trim();
-        if (trimmed.SequenceEqual("[DONE]"))
-            return true;
-        return trimmed.Length >= 2 && trimmed[0] == '{' && trimmed[^1] == '}';
-    }
+    private static bool IsSelfContained(string payload) =>
+        payload == "[DONE]" || (payload.Length >= 2 && payload[0] == '{' && payload[^1] == '}');
 }

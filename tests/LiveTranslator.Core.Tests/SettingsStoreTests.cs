@@ -119,6 +119,53 @@ public sealed class SettingsStoreTests : IDisposable
     }
 
     [Fact]
+    public void Undecryptable_key_stays_in_the_file_until_a_new_one_is_entered()
+    {
+        Directory.CreateDirectory(_dir);
+        var path = Path.Combine(_dir, "settings.json");
+        File.WriteAllText(path, """
+            { "Version": 3, "Profiles": [ { "Id": "a", "Name": "DeepSeek", "Protocol": "OpenAI", "ApiKey": "foreign-blob" } ] }
+            """);
+        var store = new SettingsStore(path, new ReversingProtector());
+
+        var loaded = store.Load();
+        Assert.Equal(["DeepSeek"], store.UnreadableKeyProfiles);
+        store.Save(loaded); // e.g. closing the window
+        Assert.Contains("foreign-blob", File.ReadAllText(path));
+
+        loaded.Profiles[0].ApiKey = "sk-new";
+        store.Save(loaded);
+        Assert.DoesNotContain("foreign-blob", File.ReadAllText(path));
+        Assert.Equal("sk-new", store.Load().Profiles[0].ApiKey);
+        Assert.Empty(store.UnreadableKeyProfiles);
+    }
+
+    [Theory]
+    [InlineData("""{ "Profiles": [ { "Id": "", "Name": "x", "Protocol": "GoogleFree" } ] }""")]
+    [InlineData("""{ "Profiles": [ { "Id": null, "Name": null, "BaseUrl": null, "Model": null, "ApiKey": null, "PresetId": null } ] }""")]
+    [InlineData("""{ "Profiles": [ null ] }""")]
+    [InlineData("""{ "Profiles": [ { "Id": "a", "Protocol": 99 } ] }""")]
+    [InlineData("""{ "Profiles": null, "Display": { "MainBounds": null }, "Overlay": { "TextColor": null, "Bounds": null }, "Network": { "Proxy": null } }""")]
+    public void Hand_edited_file_with_gaps_is_repaired(string json)
+    {
+        Directory.CreateDirectory(_dir);
+        var path = Path.Combine(_dir, "settings.json");
+        File.WriteAllText(path, json);
+
+        var loaded = new SettingsStore(path, new PlainTextProtector()).Load();
+
+        var active = loaded.FindProfile(loaded.ActiveProfileId);
+        Assert.NotNull(active);
+        Assert.NotNull(active.Name);
+        Assert.NotNull(active.ApiKey);
+        ProviderFactory.Create(active, new HttpClient()); // known protocol
+        Assert.NotNull(loaded.Overlay.TextColor);
+        Assert.NotNull(loaded.Overlay.Bounds);
+        Assert.NotNull(loaded.Display.MainBounds);
+        Assert.NotNull(loaded.Network.Proxy);
+    }
+
+    [Fact]
     public void Version_1_display_defaults_are_upgraded_but_user_choices_are_kept()
     {
         Directory.CreateDirectory(_dir);

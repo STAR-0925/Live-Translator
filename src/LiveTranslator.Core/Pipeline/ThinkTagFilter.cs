@@ -9,7 +9,7 @@ namespace LiveTranslator.Core.Pipeline;
 public sealed class ThinkTagFilter
 {
     private const string Open = "<think>";
-    private const string Close = "</think>";
+    internal const string Close = "</think>";
 
     private readonly StringBuilder _pending = new();
     private bool _inside;

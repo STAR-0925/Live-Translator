@@ -1,8 +1,6 @@
-using System.IO;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
-using System.Threading.Channels;
 
 using LiveTranslator.Core.Providers;
 using LiveTranslator.Core.Settings;
@@ -24,49 +22,6 @@ public sealed class DpapiProtector : ISecretProtector
             return value; // hand-edited plain key: accepted, encrypted on next save
         var bytes = ProtectedData.Unprotect(Convert.FromBase64String(value[Prefix.Length..]), Entropy, DataProtectionScope.CurrentUser);
         return Encoding.UTF8.GetString(bytes);
-    }
-}
-
-/// <summary>Appends finished translations to a daily TSV file without blocking the caller.</summary>
-public sealed class HistoryLog : IAsyncDisposable
-{
-    private readonly Channel<(DateTime At, string Source, string Translation)> _queue =
-        Channel.CreateUnbounded<(DateTime, string, string)>(new UnboundedChannelOptions { SingleReader = true });
-    private readonly Task _writer;
-
-    public HistoryLog(string directory)
-    {
-        Directory = directory;
-        _writer = Task.Run(WriteLoopAsync);
-    }
-
-    public string Directory { get; }
-
-    public void Append(string source, string translation) => _queue.Writer.TryWrite((DateTime.Now, source, translation));
-
-    private async Task WriteLoopAsync()
-    {
-        await foreach (var (at, source, translation) in _queue.Reader.ReadAllAsync())
-        {
-            try
-            {
-                System.IO.Directory.CreateDirectory(Directory);
-                var path = Path.Combine(Directory, at.ToString("yyyy-MM-dd") + ".tsv");
-                await File.AppendAllTextAsync(path, $"{at:HH:mm:ss}\t{Clean(source)}\t{Clean(translation)}\n", Encoding.UTF8);
-            }
-            catch (IOException)
-            {
-                // Logging must never disturb translation.
-            }
-        }
-    }
-
-    private static string Clean(string s) => s.Replace('\t', ' ').Replace('\n', ' ').Replace("\r", "");
-
-    public async ValueTask DisposeAsync()
-    {
-        _queue.Writer.TryComplete();
-        await _writer.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
     }
 }
 

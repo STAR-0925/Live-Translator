@@ -8,11 +8,13 @@ namespace LiveTranslator.Core.Providers;
 /// whether the answer really streamed or arrived in one burst (few chunks, first ≈ last).
 /// </summary>
 /// <remarks>
-/// Thread-safe. With a hedged request both copies report into the same trace; the first report of
-/// each stage wins, so times are measured from the first copy's start.
+/// Thread-safe. With a hedged request both copies report their times into the same trace; the first
+/// report of each stage wins, so times are measured from the first copy's start. The finish reason
+/// belongs to one answer, so each copy keeps its own until it is known whose answer is used.
 /// </remarks>
 public sealed class RequestTrace
 {
+    private readonly RequestTrace? _shared;
     private long _start;
     private long _headers;
     private long _firstChunk;
@@ -21,12 +23,30 @@ public sealed class RequestTrace
     private int _chunks;
     private string? _finishReason;
 
-    public void MarkStart() => Interlocked.CompareExchange(ref _start, Stopwatch.GetTimestamp(), 0);
+    public RequestTrace()
+    {
+    }
 
-    public void MarkHeaders() => Interlocked.CompareExchange(ref _headers, Stopwatch.GetTimestamp(), 0);
+    /// <summary>One copy of a hedged request: passes its times on to <paramref name="shared"/>, but not its finish reason.</summary>
+    internal RequestTrace(RequestTrace? shared) => _shared = shared;
+
+    public string? FinishReason => Volatile.Read(ref _finishReason);
+
+    public void MarkStart()
+    {
+        _shared?.MarkStart();
+        Interlocked.CompareExchange(ref _start, Stopwatch.GetTimestamp(), 0);
+    }
+
+    public void MarkHeaders()
+    {
+        _shared?.MarkHeaders();
+        Interlocked.CompareExchange(ref _headers, Stopwatch.GetTimestamp(), 0);
+    }
 
     public void MarkChunk()
     {
+        _shared?.MarkChunk();
         var now = Stopwatch.GetTimestamp();
         Interlocked.CompareExchange(ref _firstChunk, now, 0);
         Volatile.Write(ref _lastChunk, now);
@@ -34,13 +54,17 @@ public sealed class RequestTrace
     }
 
     /// <summary>The answer stream ended normally.</summary>
-    public void MarkEnd() => Interlocked.CompareExchange(ref _end, Stopwatch.GetTimestamp(), 0);
+    public void MarkEnd()
+    {
+        _shared?.MarkEnd();
+        Interlocked.CompareExchange(ref _end, Stopwatch.GetTimestamp(), 0);
+    }
 
     /// <summary>The finish reason of an answer cut off at the output token limit, whatever the service calls it.</summary>
     public const string LengthLimit = "length";
 
     /// <summary>The answer stopped at the output token limit, so it is incomplete.</summary>
-    public bool IsTruncated => Volatile.Read(ref _finishReason) == LengthLimit;
+    public bool IsTruncated => FinishReason == LengthLimit;
 
     /// <summary>The service's own reason for ending the answer (e.g. "stop", "content_filter"), or <see cref="LengthLimit"/>.</summary>
     public void SetFinishReason(string? reason)
@@ -58,7 +82,7 @@ public sealed class RequestTrace
             Since(start, Volatile.Read(ref _lastChunk)),
             Since(start, Volatile.Read(ref _end)),
             Volatile.Read(ref _chunks),
-            Volatile.Read(ref _finishReason));
+            FinishReason);
     }
 
     private static int? Since(long start, long at) =>

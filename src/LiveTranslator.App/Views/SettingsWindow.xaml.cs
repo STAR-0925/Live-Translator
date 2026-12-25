@@ -8,6 +8,7 @@ using System.Text;
 using System.Windows;
 
 using LiveTranslator.App.Services;
+using LiveTranslator.Core.Http;
 using LiveTranslator.Core.Models;
 using LiveTranslator.Core.Pipeline;
 using LiveTranslator.Core.Providers;
@@ -284,9 +285,7 @@ public partial class SettingsWindow : Window, INotifyPropertyChanged
             ValidationText.Text = $"“{profile.Name}”：{problem}";
             return;
         }
-        if (Draft.Network.Proxy is { Length: > 0 } proxy &&
-            !proxy.Equals("none", StringComparison.OrdinalIgnoreCase) && !proxy.Equals("direct", StringComparison.OrdinalIgnoreCase) &&
-            !Uri.TryCreate(proxy, UriKind.Absolute, out _))
+        if (!TranslatorHttpClient.TryParseProxy(Draft.Network.Proxy, out _, out _))
         {
             Tabs.SelectedIndex = 3;
             ValidationText.Text = "代理地址格式不正确，例如 http://127.0.0.1:7890";

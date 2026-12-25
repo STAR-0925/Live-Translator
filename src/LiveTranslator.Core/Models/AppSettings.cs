@@ -63,7 +63,13 @@ public sealed class AppSettings
         if (string.IsNullOrWhiteSpace(SystemPrompt))
             SystemPrompt = PromptBuilder.DefaultSystemPrompt;
         TargetLanguage = Languages.Get(TargetLanguage).Code;
+        ActiveProfileId ??= "";
+        BackupProfileId ??= "";
+        Network.Proxy ??= "";
 
+        Profiles.RemoveAll(p => p is null);
+        foreach (var p in Profiles)
+            p.Repair();
         if (Profiles.Count == 0)
             Profiles.Add(ProviderPresets.CreateProfile("google-free"));
         foreach (var group in Profiles.GroupBy(p => p.Id).Where(g => g.Count() > 1))
@@ -165,6 +171,7 @@ public sealed class DisplayOptions
         OriginalFontSize = Math.Clamp(OriginalFontSize, 8, 72);
         TranslationFontSize = Math.Clamp(TranslationFontSize, 8, 96);
         HistoryCount = Math.Clamp(HistoryCount, 1, 500);
+        MainBounds ??= "";
     }
 }
 
@@ -186,6 +193,9 @@ public sealed class OverlayOptions
     {
         FontSize = Math.Clamp(FontSize, 10, 120);
         BackgroundOpacity = Math.Clamp(BackgroundOpacity, 0, 1);
+        Bounds ??= "";
+        if (string.IsNullOrWhiteSpace(TextColor))
+            TextColor = DefaultTextColor;
     }
 }
 

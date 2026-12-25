@@ -29,7 +29,8 @@ public sealed class AppHost : IAsyncDisposable
         _ui = new UiUpdateQueue(dispatcher, ViewModel);
         _proxy = Settings.Network.Proxy;
         Http = CreateHttp(_proxy);
-        Log = new HistoryLog(Path.Combine(DataDirectory, "logs"));
+        Log = new HistoryLog(Path.Combine(DataDirectory, "logs"),
+            ex => _ui.PostStatus($"翻译记录写入失败: {ex.Message}", isError: true));
 
         Engine = new TranslationEngine(BuildConfig(Settings));
         Engine.EntryChanged += OnEntryChanged;

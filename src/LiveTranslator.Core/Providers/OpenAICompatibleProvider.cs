@@ -112,7 +112,7 @@ public sealed class OpenAICompatibleProvider : ProviderBase
             message.Headers.TryAddWithoutValidation("Authorization", "Bearer " + Profile.ApiKey.Trim());
     }
 
-    public override async Task<IReadOnlyList<string>> ListModelsAsync(CancellationToken ct = default)
+    protected override async Task<IReadOnlyList<string>> ListModelsCoreAsync(CancellationToken ct)
     {
         using var message = new HttpRequestMessage(HttpMethod.Get, CombineUrl(ReplaceEndpointSuffix(Profile.BaseUrl), "/models"));
         Authorize(message);

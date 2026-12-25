@@ -51,4 +51,16 @@ public sealed class ProviderException : Exception
 
     /// <summary>The vendor's own error text, without the status prefix and hint.</summary>
     public string? Detail { get; init; }
+
+    /// <summary>How long the service asked to be left alone, if it said so.</summary>
+    public TimeSpan? RetryAfter { get; init; }
+
+    /// <summary>
+    /// The same request may well succeed a moment later: the service is overloaded or limiting the
+    /// rate, or the connection failed. A timeout is not in here: it has already used up the time
+    /// in which a caption is worth waiting for.
+    /// </summary>
+    public bool IsTransient => StatusCode is { } status
+        ? status is HttpStatusCode.TooManyRequests or HttpStatusCode.RequestTimeout || (int)status >= 500
+        : InnerException is HttpRequestException or IOException;
 }

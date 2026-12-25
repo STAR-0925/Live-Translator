@@ -103,7 +103,25 @@ public abstract partial class ProviderBase : ITranslationProvider
         }
     }
 
-    public virtual Task<IReadOnlyList<string>> ListModelsAsync(CancellationToken ct = default) =>
+    /// <exception cref="ProviderException">The service failed or did not answer with a model list.</exception>
+    public async Task<IReadOnlyList<string>> ListModelsAsync(CancellationToken ct = default)
+    {
+        try
+        {
+            return await ListModelsCoreAsync(ct).ConfigureAwait(false);
+        }
+        catch (JsonException ex)
+        {
+            // Typically a gateway's web page, because the address lacks its API path.
+            throw new ProviderException("接口返回的不是模型列表，请检查接口地址是否完整（很多服务以 /v1 结尾）", inner: ex);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested && ex is not ProviderException)
+        {
+            throw Translate(ex);
+        }
+    }
+
+    protected virtual Task<IReadOnlyList<string>> ListModelsCoreAsync(CancellationToken ct) =>
         Task.FromResult<IReadOnlyList<string>>([]);
 
     /// <summary>
@@ -187,7 +205,7 @@ public abstract partial class ProviderBase : ITranslationProvider
             {
                 body = "";
             }
-            throw CreateHttpError(response.StatusCode, body);
+            throw CreateHttpError(response.StatusCode, body, RetryAfter(response));
         }
     }
 
@@ -231,7 +249,14 @@ public abstract partial class ProviderBase : ITranslationProvider
     protected static ProviderException StreamError(string message) =>
         new($"服务返回错误: {message}") { Detail = message };
 
-    internal static ProviderException CreateHttpError(HttpStatusCode status, string body)
+    private static TimeSpan? RetryAfter(HttpResponseMessage response)
+    {
+        var value = response.Headers.RetryAfter;
+        var wait = value?.Delta ?? (value?.Date is { } date ? date - DateTimeOffset.UtcNow : null);
+        return wait > TimeSpan.Zero ? wait : null;
+    }
+
+    internal static ProviderException CreateHttpError(HttpStatusCode status, string body, TimeSpan? retryAfter = null)
     {
         var detail = ExtractErrorMessage(body);
         var hint = (int)status switch
@@ -249,7 +274,7 @@ public abstract partial class ProviderBase : ITranslationProvider
             message += $": {detail}";
         if (hint.Length > 0)
             message += $"（{hint}）";
-        return new ProviderException(message, status) { Detail = detail };
+        return new ProviderException(message, status) { Detail = detail, RetryAfter = retryAfter };
     }
 
     internal static string ExtractErrorMessage(string body)

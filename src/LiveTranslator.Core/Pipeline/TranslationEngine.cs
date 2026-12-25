@@ -91,6 +91,15 @@ public sealed class TranslationEngine : IAsyncDisposable
     private const int MinRetractedKey = 4;
     private const int MinAdoptedTail = 6;
 
+    // A finished sentence is asked for again after a transient failure; the waits grow by the same factor.
+    private const int MaxRetries = 2;
+    private const int RetryBackoffFactor = 3;
+    private static readonly TimeSpan FirstRetryDelay = TimeSpan.FromMilliseconds(500);
+    private static readonly TimeSpan MaxRetryDelay = TimeSpan.FromSeconds(5); // later than this a caption is no use any more
+
+    // While the service keeps failing, speculation pauses for 1, 2, 4... seconds instead of sending every word.
+    private static readonly TimeSpan MaxSpeculationPause = TimeSpan.FromSeconds(30);
+
     private static readonly char[] ClauseBreaks = [',', '，', '、', ';', '；', ':', '：'];
     private static readonly char[] LeadingJunk = [' ', ',', '，', '、', ';', '；', ':', '：', '.', '。'];
 
@@ -125,6 +134,9 @@ public sealed class TranslationEngine : IAsyncDisposable
     private string? _pendingPartial;
     private long _lastPartialStart;
     private long _lastPartialChange;
+    private int _failuresInRow;
+    private long _failedAt;                     // start of the current speculation pause
+    private TimeSpan _speculationPause;
     private double _changeGapMs;                // smoothed time between caption updates (speaking cadence)
     private string _chunkKey = "";              // already-committed clauses of the unfinished sentence
     private long _chunkGroup;                   // display group of those clauses
@@ -178,6 +190,7 @@ public sealed class TranslationEngine : IAsyncDisposable
             if (providerChanged)
             {
                 CancelPartials();
+                ResumeSpeculation(); // the failures were the old service's
                 _partialTranslation = "";
                 _pendingPartial = WantsPartialTranslation(_partialSource, _partialKey, config.Options) ? _partialSource : null;
                 EmitPartial();
@@ -762,9 +775,38 @@ public sealed class TranslationEngine : IAsyncDisposable
     {
         if (_pendingPartial is null)
             return null;
+        var pause = _speculationPause - _time.GetElapsedTime(_failedAt, now);
+        if (pause > TimeSpan.Zero)
+            return pause;
         if (RunningPartials >= _config.Options.PartialMaxInFlight)
             return PreemptAfter - _time.GetElapsedTime(_lastPartialChange, now);
         return TimeSpan.FromMilliseconds(_config.Options.PartialIntervalMs) - _time.GetElapsedTime(_lastPartialStart, now);
+    }
+
+    /// <summary>
+    /// The service failed: hold speculation back, longer each time it fails again. Requests that were
+    /// already on their way when the pause began say nothing new and do not extend it.
+    /// </summary>
+    private void PauseSpeculation(Job job, Exception ex, long now)
+    {
+        var wait = (ex as ProviderException)?.RetryAfter ?? TimeSpan.Zero;
+        if (_failuresInRow == 0 || job.SentAt >= _failedAt)
+        {
+            _failuresInRow++;
+            _failedAt = now;
+            _speculationPause = TimeSpan.FromSeconds(Math.Min(Math.Pow(2, Math.Min(_failuresInRow, 10) - 1), MaxSpeculationPause.TotalSeconds));
+        }
+        if (wait > _speculationPause)
+            _speculationPause = wait < MaxSpeculationPause ? wait : MaxSpeculationPause;
+    }
+
+    private void ResumeSpeculation()
+    {
+        if (_failuresInRow == 0)
+            return;
+        _failuresInRow = 0;
+        _speculationPause = TimeSpan.Zero;
+        SignalWake();
     }
 
     /// <summary>A pause counts as real once it is twice the speaker's usual gap between updates.</summary>
@@ -883,7 +925,6 @@ public sealed class TranslationEngine : IAsyncDisposable
         Text = text,
         Key = key,
         Entry = entry,
-        Speculative = entry is null,
         Config = cfg,
         Cts = CancellationTokenSource.CreateLinkedTokenSource(_life.Token),
         Context = cfg.Options.ContextSentences > 0
@@ -910,25 +951,20 @@ public sealed class TranslationEngine : IAsyncDisposable
                 await slots.WaitAsync(ct).ConfigureAwait(false);
                 slotHeld = true;
             }
-            var cfg = job.Config;
-            var provider = job.Speculative ? cfg.SpeculativeProvider ?? cfg.Provider : cfg.Provider;
-            var request = new TranslationRequest(job.Text, cfg.Target, job.Context, cfg.SystemPrompt) { Trace = job.Trace };
-            var filter = new ThinkTagFilter();
-            await foreach (var chunk in provider.TranslateStreamAsync(request, ct).ConfigureAwait(false))
+            for (int attempt = 0; ; attempt++)
             {
-                var visible = filter.Push(chunk);
-                if (visible.Length > 0)
+                try
                 {
-                    lock (_gate)
-                        OnOutput(job, visible);
+                    await RequestAsync(job, ct).ConfigureAwait(false);
+                    return;
                 }
-            }
-            var tail = filter.Flush();
-            lock (_gate)
-            {
-                if (tail.Length > 0)
-                    OnOutput(job, tail);
-                OnCompleted(job);
+                catch (ProviderException ex) when (!ct.IsCancellationRequested)
+                {
+                    if (RetryDelay(job, ex, attempt) is not { } delay)
+                        throw;
+                    // The slot stays taken meanwhile, so a struggling service gets fewer requests, not more.
+                    await Task.Delay(delay, _time, ct).ConfigureAwait(false);
+                }
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -947,6 +983,56 @@ public sealed class TranslationEngine : IAsyncDisposable
             lock (_gate)
                 job.Cts.Dispose(); // under the lock so it never races Abandon()
             Interlocked.Exchange(ref _lastActivity, _time.GetTimestamp());
+        }
+    }
+
+    private async Task RequestAsync(Job job, CancellationToken ct)
+    {
+        var cfg = job.Config;
+        ITranslationProvider provider;
+        lock (_gate)
+        {
+            // Speculation that has become the final translation is retried like one, backup included.
+            provider = job.Entry is null ? cfg.SpeculativeProvider ?? cfg.Provider : cfg.Provider;
+            job.SentAt = _time.GetTimestamp();
+        }
+        var request = new TranslationRequest(job.Text, cfg.Target, job.Context, cfg.SystemPrompt) { Trace = job.Trace };
+        var filter = new ThinkTagFilter();
+        await foreach (var chunk in provider.TranslateStreamAsync(request, ct).ConfigureAwait(false))
+        {
+            var visible = filter.Push(chunk);
+            if (visible.Length > 0)
+            {
+                lock (_gate)
+                    OnOutput(job, visible);
+            }
+        }
+        var tail = filter.Flush();
+        lock (_gate)
+        {
+            if (tail.Length > 0)
+                OnOutput(job, tail);
+            OnCompleted(job);
+        }
+    }
+
+    /// <summary>
+    /// How long to wait before asking again, or null to give up. Only finished sentences are retried:
+    /// speculation is replaced by the next word anyway. An answer that had begun is not started over.
+    /// </summary>
+    private TimeSpan? RetryDelay(Job job, ProviderException ex, int attempt)
+    {
+        lock (_gate)
+        {
+            if (job.Abandoned || job.Entry is null || job.HasOutput || !ex.IsTransient || attempt >= MaxRetries)
+                return null;
+            var delay = FirstRetryDelay * Math.Pow(RetryBackoffFactor, attempt);
+            if (ex.RetryAfter is { } asked && asked > delay)
+                delay = asked;
+            if (delay > MaxRetryDelay)
+                return null;
+            PauseSpeculation(job, ex, _time.GetTimestamp());
+            return delay;
         }
     }
 
@@ -975,6 +1061,7 @@ public sealed class TranslationEngine : IAsyncDisposable
         if (job.Abandoned)
             return;
         job.Completed = true;
+        ResumeSpeculation();
         if (job.Entry is { } e)
         {
             if (e.Job == job)
@@ -1003,6 +1090,7 @@ public sealed class TranslationEngine : IAsyncDisposable
         if (job.Abandoned)
             return;
         job.Failed = true;
+        PauseSpeculation(job, ex, _time.GetTimestamp());
         var message = ex is ProviderException ? ex.Message : $"{ex.GetType().Name}: {ex.Message}";
         if (job.Entry is { } e)
         {
@@ -1107,7 +1195,15 @@ public sealed class TranslationEngine : IAsyncDisposable
 
     private static string CacheKey(EngineConfig cfg, string key) => $"{cfg.CacheScope}\u001f{cfg.Target.Code}\u001f{key}";
 
-    private static string CleanStreaming(string text) => text.Replace("\r", "").Replace('\n', ' ').TrimStart();
+    private static string CleanStreaming(string text)
+    {
+        // Some chat templates open the thinking block in the prompt, so only its end shows up in the
+        // answer. ThinkTagFilter cannot know that before the tag arrives; drop the thoughts once it has.
+        var thoughts = text.LastIndexOf(ThinkTagFilter.Close, StringComparison.Ordinal);
+        if (thoughts >= 0)
+            text = text[(thoughts + ThinkTagFilter.Close.Length)..];
+        return text.Replace("\r", "").Replace('\n', ' ').TrimStart();
+    }
 
     private static string CleanFinal(string text) => CleanStreaming(text).Trim();
 
@@ -1140,11 +1236,11 @@ public sealed class TranslationEngine : IAsyncDisposable
         public required string Key;
         public required EngineConfig Config;
         public Entry? Entry;
-        public bool Speculative; // started for unfinished text (stays true if later promoted)
         public SemaphoreSlim? Slots;
         public CancellationTokenSource? Cts;
         public IReadOnlyList<ContextPair> Context = [];
         public long CreatedAt;
+        public long SentAt; // latest attempt
         public long Seq;
         public readonly StringBuilder Buffer = new();
         public readonly RequestTrace Trace = new();

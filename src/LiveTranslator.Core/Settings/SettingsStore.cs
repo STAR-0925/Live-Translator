@@ -33,6 +33,7 @@ public sealed class SettingsStore
 
     private readonly ISecretProtector _protector;
     private readonly object _writeGate = new();
+    private readonly Dictionary<string, string> _unreadableKeys = []; // profile id → the key as stored in the file
 
     public SettingsStore(string path, ISecretProtector protector)
     {
@@ -44,6 +45,13 @@ public sealed class SettingsStore
 
     /// <summary>Set when the last <see cref="Load"/> found an unreadable file and moved it aside.</summary>
     public string? RecoveredBackupPath { get; private set; }
+
+    /// <summary>
+    /// Names of the profiles whose API key the last <see cref="Load"/> could not decrypt. Their key reads
+    /// as empty, but the stored value stays in the file until a new key is entered, so it works again
+    /// under the Windows account that encrypted it.
+    /// </summary>
+    public IReadOnlyList<string> UnreadableKeyProfiles { get; private set; } = [];
 
     public AppSettings Load()
     {
@@ -72,6 +80,9 @@ public sealed class SettingsStore
 
         settings.Migrate();
         settings.Normalize();
+        var unreadable = new List<string>();
+        lock (_writeGate)
+            _unreadableKeys.Clear();
         foreach (var profile in settings.Profiles)
         {
             if (string.IsNullOrEmpty(profile.ApiKey))
@@ -82,9 +93,14 @@ public sealed class SettingsStore
             }
             catch (Exception)
             {
-                profile.ApiKey = ""; // encrypted for another account/machine: ask the user again
+                // Encrypted for another account/machine: ask the user again, but do not lose the original.
+                lock (_writeGate)
+                    _unreadableKeys[profile.Id] = profile.ApiKey;
+                unreadable.Add(profile.Name);
+                profile.ApiKey = "";
             }
         }
+        UnreadableKeyProfiles = unreadable;
         return settings;
     }
 
@@ -92,14 +108,21 @@ public sealed class SettingsStore
     public void Save(AppSettings settings)
     {
         var copy = Clone(settings);
-        foreach (var profile in copy.Profiles)
-        {
-            if (!string.IsNullOrEmpty(profile.ApiKey))
-                profile.ApiKey = _protector.Protect(profile.ApiKey);
-        }
-
         lock (_writeGate)
         {
+            foreach (var profile in copy.Profiles)
+            {
+                if (!string.IsNullOrEmpty(profile.ApiKey))
+                {
+                    profile.ApiKey = _protector.Protect(profile.ApiKey);
+                    _unreadableKeys.Remove(profile.Id); // replaced by the user
+                }
+                else if (_unreadableKeys.TryGetValue(profile.Id, out var stored))
+                {
+                    profile.ApiKey = stored;
+                }
+            }
+
             var dir = System.IO.Path.GetDirectoryName(Path);
             if (!string.IsNullOrEmpty(dir))
                 Directory.CreateDirectory(dir);

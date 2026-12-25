@@ -130,7 +130,7 @@ public sealed class GeminiProvider : ProviderBase
             message.Headers.TryAddWithoutValidation("x-goog-api-key", Profile.ApiKey.Trim());
     }
 
-    public override async Task<IReadOnlyList<string>> ListModelsAsync(CancellationToken ct = default)
+    protected override async Task<IReadOnlyList<string>> ListModelsCoreAsync(CancellationToken ct)
     {
         using var message = new HttpRequestMessage(HttpMethod.Get, Profile.BaseUrl.Trim().TrimEnd('/') + "/models?pageSize=1000");
         Authorize(message);

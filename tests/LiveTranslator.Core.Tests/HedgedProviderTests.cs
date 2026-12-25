@@ -77,6 +77,59 @@ public class HedgedProviderTests
         Assert.Equal("primary down", ex.Message);
     }
 
+    [Fact]
+    public async Task Primary_without_any_text_starts_the_backup_immediately()
+    {
+        var hedged = new HedgedProvider(new FakeProvider((_, _) => Empty()), FakeProvider.Echo(), TimeSpan.FromSeconds(10));
+
+        var sw = Stopwatch.StartNew();
+        var result = string.Concat(await TestData.Collect(hedged.TranslateStreamAsync(TestData.Request("x"))));
+
+        Assert.Equal("T(x )", result);
+        Assert.True(sw.ElapsedMilliseconds < 2000);
+    }
+
+    [Fact]
+    public async Task Empty_backup_does_not_beat_a_slower_primary()
+    {
+        var hedged = new HedgedProvider(FakeProvider.Echo(firstTokenMs: 200), new FakeProvider((_, _) => Empty()), TimeSpan.FromMilliseconds(20));
+
+        Assert.Equal("T(x )", string.Concat(await TestData.Collect(hedged.TranslateStreamAsync(TestData.Request("x")))));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Nothing_from_either_ends_with_an_empty_answer(bool backupFails)
+    {
+        var hedged = new HedgedProvider(
+            new FakeProvider((_, _) => Empty()),
+            new FakeProvider((_, _) => backupFails ? Fail("backup down") : Empty()),
+            TimeSpan.FromSeconds(10));
+
+        Assert.Empty(await TestData.Collect(hedged.TranslateStreamAsync(TestData.Request("x"))).WaitAsync(TimeSpan.FromSeconds(3)));
+    }
+
+    [Fact]
+    public async Task Finish_reason_is_that_of_the_answer_used()
+    {
+        // The primary spent its tokens on thinking; the backup's answer is complete, not cut off.
+        var hedged = new HedgedProvider(
+            new FakeProvider((r, _) => Empty(r.Trace, RequestTrace.LengthLimit)), FakeProvider.Echo(), TimeSpan.FromSeconds(10));
+        var trace = new RequestTrace();
+
+        await TestData.Collect(hedged.TranslateStreamAsync(TestData.Request("x") with { Trace = trace }));
+
+        Assert.False(trace.IsTruncated);
+    }
+
+    private static async IAsyncEnumerable<string> Empty(RequestTrace? trace = null, string? finishReason = null)
+    {
+        await Task.Yield();
+        trace?.SetFinishReason(finishReason);
+        yield break;
+    }
+
     private static async IAsyncEnumerable<string> Fail(string message, [EnumeratorCancellation] CancellationToken ct = default)
     {
         await Task.Yield();

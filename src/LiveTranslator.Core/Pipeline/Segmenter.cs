@@ -27,7 +27,7 @@ public static class Segmenter
             var c = text[i];
             if (!IsSentenceEnd(c))
                 continue;
-            if (c == '.' && (IsDecimalPoint(text, i) || IsAbbreviation(text, start, i)))
+            if (c == '.' && (IsInsideWord(text, i) || IsAbbreviation(text, start, i)))
                 continue;
 
             int end = i + 1;
@@ -42,8 +42,11 @@ public static class Segmenter
         return new Segmentation(complete, text[start..].Trim());
     }
 
-    private static bool IsDecimalPoint(string text, int i) =>
-        i > 0 && i + 1 < text.Length && char.IsDigit(text[i - 1]) && char.IsDigit(text[i + 1]);
+    /// <summary>The dot of a decimal ("3.5") or of a name ("google.com", "Node.js").</summary>
+    private static bool IsInsideWord(string text, int i) =>
+        i > 0 && i + 1 < text.Length &&
+        ((char.IsDigit(text[i - 1]) && char.IsDigit(text[i + 1])) ||
+         (char.IsAsciiLetterOrDigit(text[i - 1]) && char.IsAsciiLetterLower(text[i + 1])));
 
     private static bool IsAbbreviation(string text, int sentenceStart, int dot)
     {
